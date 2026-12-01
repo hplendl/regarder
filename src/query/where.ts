@@ -63,13 +63,26 @@ export function combineWhere(base: string | undefined | null, extra: string): st
   return `(${left}) AND (${extra})`;
 }
 
-export function objectIdWhere(objectIdField: string, objectIds: number[]): string {
+export const OBJECT_ID_IN_CHUNK = 1000;
+
+export function objectIdWhere(
+  objectIdField: string,
+  objectIds: number[],
+  chunkSize = OBJECT_ID_IN_CHUNK,
+): string {
   if (!FIELD_NAME.test(objectIdField)) {
     throw new Error("The layer object id field is not a safe name.");
   }
   const ids = objectIds.filter((id) => Number.isInteger(id));
   if (ids.length === 0) return "1=0";
-  return `${objectIdField} IN (${ids.join(",")})`;
+  const size = chunkSize >= 1 ? chunkSize : OBJECT_ID_IN_CHUNK;
+  const clauses: string[] = [];
+  for (let offset = 0; offset < ids.length; offset += size) {
+    const slice = ids.slice(offset, offset + size);
+    clauses.push(`${objectIdField} IN (${slice.join(",")})`);
+  }
+  if (clauses.length === 1) return clauses[0];
+  return clauses.map((clause) => `(${clause})`).join(" OR ");
 }
 
 function sqlOperator(operator: QueryOperator): string {

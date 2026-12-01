@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { toCsv } from "../src/export/csv.ts";
 import { exportFilename, pickAttributes } from "../src/export/fields.ts";
 import { toGeoJson } from "../src/export/geojson.ts";
-import { webMercatorToLngLat } from "../src/export/geometry.ts";
+import { arcgisGeometryToGeoJson, webMercatorToLngLat } from "../src/export/geometry.ts";
+import { featureFilter, replicaGeometry, replicaWhere } from "../src/export/selection-filter.ts";
 import {
   buildReplicaBody,
   interpretReplicaPayload,
@@ -11,7 +12,9 @@ import {
   requestReplica,
 } from "../src/export/replica.ts";
 import { collectPages } from "../src/query/page.ts";
+import { queryExtentForObjectIds } from "../src/query/extent.ts";
 import { buildWhereClause, combineWhere, objectIdWhere } from "../src/query/where.ts";
+import { iwaExpirationMinutes } from "../src/auth/expiration.ts";
 import { isDrawn } from "../src/map/visibility.ts";
 
 describe("attribute queries", () => {
@@ -184,13 +187,11 @@ describe("service extracts", () => {
       resultUrl: "https://example.com/extract.zip",
     });
 
-    const fetchImpl = vi
+    const requestImpl = vi
       .fn()
-      .mockResolvedValueOnce(jsonResponse({ statusUrl: "https://example.com/jobs/1" }))
-      .mockResolvedValueOnce(jsonResponse({ status: "InProgress" }))
-      .mockResolvedValueOnce(
-        jsonResponse({ status: "Completed", resultUrl: "https://example.com/bay.zip" }),
-      );
+      .mockResolvedValueOnce({ statusUrl: "https://example.com/jobs/1" })
+      .mockResolvedValueOnce({ status: "InProgress" })
+      .mockResolvedValueOnce({ status: "Completed", resultUrl: "https://example.com/bay.zip" });
     await expect(
       requestReplica(
         "https://example.com/FeatureServer",
@@ -202,11 +203,14 @@ describe("service extracts", () => {
           geometryType: "esriGeometryEnvelope",
           inSR: 4326,
         },
-        fetchImpl,
+        requestImpl,
         { timeoutMs: 1000, intervalMs: 1, sleep: async () => undefined },
       ),
     ).resolves.toEqual({ resultUrl: "https://example.com/bay.zip" });
-    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(requestImpl).toHaveBeenCalledTimes(3);
+    expect(requestImpl.mock.calls[0]?.[0]).toBe("https://example.com/FeatureServer/createReplica");
+    expect(requestImpl.mock.calls[0]?.[1]).toMatchObject({ method: "POST" });
+    expect(requestImpl.mock.calls[1]?.[1]).toMatchObject({ method: "GET", query: { f: "json" } });
   });
 });
 
@@ -238,9 +242,140 @@ describe("paging and visibility", () => {
   });
 });
 
-function jsonResponse(body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
+describe("selection export filters", () => {
+  const layer = {
+    objectIdField: "OBJECTID",
+    definitionExpression: "pop2000 > 100000",
+    fullExtent: {
+      xmin: -124,
+      ymin: 32,
+      xmax: -114,
+      ymax: 42,
+      spatialReference: { wkid: 4326 },
+    },
+  };
+
+  it("exports the object-id set, not the original sketch geometry", () => {
+    const selection = { objectIds: [4, 9, 12], geometry: { type: "polygon" }, where: "1=1" };
+    expect(featureFilter({ scope: "selected", selection })).toEqual({ objectIds: [4, 9, 12] });
+    expect(replicaWhere({ layer, scope: "selected", selection })).toBe(
+      "(pop2000 > 100000) AND (OBJECTID IN (4,9,12))",
+    );
+    expect(replicaGeometry({ layer, scope: "selected" })).toEqual({
+      geometry: JSON.stringify({ xmin: -124, ymin: 32, xmax: -114, ymax: 42 }),
+      geometryType: "esriGeometryEnvelope",
+      inSR: 4326,
+    });
   });
+
+  it("does not export features when the selection was cleared", () => {
+    expect(featureFilter({ scope: "selected", selection: { objectIds: [] } })).toEqual({
+      objectIds: [-1],
+    });
+    expect(replicaWhere({ layer, scope: "selected", selection: { objectIds: [] } })).toBe("1=0");
+    expect(replicaWhere({ layer, scope: "all" })).toBe("(pop2000 > 100000) AND (1=1)");
+  });
+});
+
+describe("polygon export", () => {
+  it("writes a hole as a GeoJSON ring inside its outer ring", () => {
+    const result = arcgisGeometryToGeoJson({
+      rings: [
+        [
+          [0, 0],
+          [0, 10],
+          [10, 10],
+          [10, 0],
+          [0, 0],
+        ],
+        [
+          [2, 2],
+          [8, 2],
+          [8, 8],
+          [2, 8],
+          [2, 2],
+        ],
+      ],
+      spatialReference: { wkid: 4326 },
+    });
+    expect("geometry" in result && result.geometry.type === "Polygon").toBe(true);
+    if (!("geometry" in result) || result.geometry.type !== "Polygon") return;
+    expect(result.geometry.coordinates).toHaveLength(2);
+    const [outer, hole] = result.geometry.coordinates;
+    expect(outer?.[0]).toEqual(outer?.at(-1));
+    // GeoJSON: exterior counterclockwise, hole clockwise.
+    expect(signed(outer ?? [])).toBeGreaterThan(0);
+    expect(signed(hole ?? [])).toBeLessThan(0);
+  });
+
+  it("writes disjoint outer rings as a MultiPolygon", () => {
+    const result = arcgisGeometryToGeoJson({
+      rings: [
+        [
+          [0, 0],
+          [0, 5],
+          [5, 5],
+          [5, 0],
+          [0, 0],
+        ],
+        [
+          [10, 0],
+          [10, 5],
+          [15, 5],
+          [15, 0],
+          [10, 0],
+        ],
+      ],
+      spatialReference: { wkid: 4326 },
+    });
+    expect("geometry" in result && result.geometry.type === "MultiPolygon").toBe(true);
+    if (!("geometry" in result) || result.geometry.type !== "MultiPolygon") return;
+    expect(result.geometry.coordinates).toHaveLength(2);
+    expect(result.geometry.coordinates[0]).toHaveLength(1);
+    expect(result.geometry.coordinates[1]).toHaveLength(1);
+  });
+});
+
+describe("object id lists, extent queries, and IWA expiration", () => {
+  it("splits long object-id filters into OR-ed IN clauses", () => {
+    expect(objectIdWhere("OBJECTID", [1, 2, 3, 4, 5], 2)).toBe(
+      "(OBJECTID IN (1,2)) OR (OBJECTID IN (3,4)) OR (OBJECTID IN (5))",
+    );
+  });
+
+  it("unions queryExtent results across id batches", async () => {
+    const calls: number[][] = [];
+    const layer = {
+      createQuery: () => ({ objectIds: [] as number[] }),
+      queryExtent: async (query: { objectIds?: number[] }) => {
+        calls.push([...(query.objectIds ?? [])]);
+        const first = query.objectIds?.[0] ?? 0;
+        return {
+          extent: { xmin: first, ymin: 0, xmax: first + 1, ymax: 1 },
+        };
+      },
+    };
+    const extent = await queryExtentForObjectIds(layer, [1, 2, 3, 4, 5], 2);
+    expect(calls).toEqual([[1, 2], [3, 4], [5]]);
+    expect(extent).toEqual({ xmin: 1, ymin: 0, xmax: 6, ymax: 1 });
+  });
+
+  it("defaults IWA token expiration to 60 minutes", () => {
+    expect(iwaExpirationMinutes(undefined)).toBe(60);
+    expect(iwaExpirationMinutes(480)).toBe(480);
+    expect(iwaExpirationMinutes(0)).toBe(60);
+    expect(iwaExpirationMinutes(-5)).toBe(60);
+    expect(iwaExpirationMinutes(90.8)).toBe(90);
+  });
+});
+
+function signed(ring: number[][]): number {
+  let sum = 0;
+  for (let i = 0; i < ring.length - 1; i += 1) {
+    const current = ring[i];
+    const next = ring[i + 1];
+    if (!current || !next) continue;
+    sum += current[0] * next[1] - next[0] * current[1];
+  }
+  return sum / 2;
 }

@@ -3,6 +3,7 @@ import IdentityManager from "@arcgis/core/identity/IdentityManager.js";
 import OAuthInfo from "@arcgis/core/identity/OAuthInfo.js";
 import esriRequest from "@arcgis/core/request.js";
 import type { RegarderConfig } from "../config/types.ts";
+import { iwaExpirationMinutes } from "./expiration.ts";
 
 export interface SignedInUser {
   username: string;
@@ -57,11 +58,14 @@ export async function signInOAuth(portalUrl: string): Promise<SignedInUser> {
   return (await readSelf(portalUrl)) ?? { username: "Signed in" };
 }
 
-export async function signInIwa(portalUrl: string): Promise<SignedInUser> {
+export async function signInIwa(
+  portalUrl: string,
+  expirationMinutes?: number,
+): Promise<SignedInUser> {
   const body = new URLSearchParams({
     f: "json",
     referer: window.location.origin,
-    expiration: "60",
+    expiration: String(iwaExpirationMinutes(expirationMinutes)),
   });
   const response = await fetch(`${portalUrl}/sharing/rest/generateToken`, {
     method: "POST",
