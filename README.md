@@ -15,6 +15,16 @@ gallery, print, and the feature table. There is no backend. A new deployment is 
 
 ![United States reference, with states, highways, and cities](docs/screenshots/map-layers.png)
 
+## Video walkthrough
+
+A 3-minute narrated walkthrough of Regarder: what it is, how to configure and deploy it, and how
+select, export, print, and sign-in work.
+
+- [Watch the video on GitHub](https://github.com/hplendl/regarder/blob/main/docs/video/Regarder_Explainer.mp4)
+- [MP4](docs/video/Regarder_Explainer.mp4)
+- [MP3](docs/video/Regarder_Explainer.mp3)
+- [Transcript](docs/video/transcript.md)
+
 ## Features
 
 - One JSON file describes the title, portal, basemap, extent, and every layer.
