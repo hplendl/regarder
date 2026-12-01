@@ -12,8 +12,9 @@ import {
   type ReplicaFormat,
   type ServiceExportInfo,
 } from "../export/replica.ts";
+import { authenticatedJsonRequest, type JsonRequestFn } from "../request.ts";
 import { collectPages } from "../query/page.ts";
-import { combineWhere, objectIdWhere } from "../query/where.ts";
+import { featureFilter, replicaGeometry, replicaWhere } from "../export/selection-filter.ts";
 import { layerPageSize, type SelectionEntry } from "./selection.ts";
 import type { QueryLayer } from "../map/layers.ts";
 
@@ -27,13 +28,19 @@ export interface ExportOutcome {
 
 const infoCache = new Map<string, ServiceExportInfo>();
 
-export async function serviceExportInfo(layer: QueryLayer): Promise<ServiceExportInfo> {
+export function clearServiceExportCache(): void {
+  infoCache.clear();
+}
+
+export async function serviceExportInfo(
+  layer: QueryLayer,
+  requestImpl: JsonRequestFn = authenticatedJsonRequest,
+): Promise<ServiceExportInfo> {
   const parts = parseFeatureLayerUrl(layer.url ?? undefined);
   if (!parts) return { supportsReplica: false, formats: [] };
   const cached = infoCache.get(parts.root);
   if (cached) return cached;
-  const response = await fetch(`${parts.root}?f=json`);
-  const info = interpretServiceInfo(await response.json());
+  const info = interpretServiceInfo(await requestImpl(parts.root, { query: { f: "json" } }));
   infoCache.set(parts.root, info);
   return info;
 }
@@ -146,10 +153,6 @@ async function fetchFeatures(options: {
       query.outFields = fields;
       query.outSpatialReference = { wkid: 4326 };
       if (filter.objectIds) query.objectIds = filter.objectIds;
-      if (filter.geometry) {
-        query.geometry = filter.geometry;
-        query.spatialRelationship = "intersects";
-      }
       if (filter.where) query.where = filter.where;
       const result = await options.layer.queryFeatures(query);
       return {
@@ -158,72 +161,6 @@ async function fetchFeatures(options: {
       };
     },
   });
-}
-
-function featureFilter(options: {
-  layer: QueryLayer;
-  scope: "selected" | "all";
-  selection?: SelectionEntry;
-}): { objectIds?: number[]; geometry?: __esri.Geometry; where?: string } {
-  if (options.scope === "all") return { where: "1=1" };
-  const selection = options.selection;
-  if (!selection) return { objectIds: [-1] };
-  if (selection.geometry)
-    return {
-      geometry: selection.geometry,
-      where: selection.where === "1=1" ? undefined : selection.where,
-    };
-  return { objectIds: selection.objectIds };
-}
-
-function replicaWhere(options: {
-  layer: QueryLayer;
-  scope: "selected" | "all";
-  selection?: SelectionEntry;
-}): string {
-  const base = options.layer.definitionExpression;
-  if (options.scope === "all") return combineWhere(base, "1=1");
-  const selection = options.selection;
-  if (selection?.geometry)
-    return combineWhere(base, selection.where === "1=1" ? "1=1" : selection.where);
-  if (selection?.objectIds.length) {
-    return combineWhere(
-      base,
-      objectIdWhere(options.layer.objectIdField, selection.objectIds.slice(0, 2000)),
-    );
-  }
-  return "1=0";
-}
-
-function replicaGeometry(options: {
-  layer: QueryLayer;
-  selection?: SelectionEntry;
-  scope: "selected" | "all";
-}): { geometry: string; geometryType: string; inSR: number } | null {
-  const selected = options.scope === "selected" ? options.selection?.geometry : undefined;
-  if (selected?.type === "polygon") {
-    const polygon = selected as __esri.Polygon;
-    const inSR = polygon.spatialReference?.wkid;
-    if (!inSR || !polygon.rings) return null;
-    return {
-      geometry: JSON.stringify({ rings: polygon.rings }),
-      geometryType: "esriGeometryPolygon",
-      inSR,
-    };
-  }
-  const extent = options.layer.fullExtent;
-  const inSR = extent?.spatialReference?.wkid;
-  if (!extent || !inSR) return null;
-  return {
-    geometry: JSON.stringify({
-      xmin: extent.xmin,
-      ymin: extent.ymin,
-      xmax: extent.xmax,
-      ymax: extent.ymax,
-    }),
-    geometryType: "esriGeometryEnvelope",
-    inSR,
-  };
 }
 
 function graphicToFeature(graphic: __esri.Graphic): ExportFeature {

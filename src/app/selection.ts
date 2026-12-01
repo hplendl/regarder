@@ -144,7 +144,7 @@ export class SelectionController {
     this.entries.set(entry.id, {
       entry,
       objectIds,
-      total: truncated ? objectIds.length : objectIds.length,
+      total: objectIds.length,
       truncated,
       where,
       geometry: geometry ?? previous?.geometry,
@@ -237,7 +237,8 @@ export async function collectObjectIds(
 }
 
 export function layerPageSize(layer: QueryLayer): number {
-  const capabilities = layer.capabilities as { query?: { maxRecordCount?: number } } | nullish;
+  const capabilities = layer.capabilities as
+    { query?: { maxRecordCount?: number } } | null | undefined;
   const max = capabilities?.query?.maxRecordCount;
   return max && max > 0 ? Math.min(max, 2000) : 1000;
 }

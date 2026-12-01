@@ -22,14 +22,20 @@ import { APP_VERSION } from "../config/defaults.ts";
 import { loadExampleCatalog, resolveConfigDocument } from "../config/load.ts";
 import { normalizeConfig } from "../config/normalize.ts";
 import { resolveApiKey, resolveAppId } from "../config/secrets.ts";
-import type { RegarderConfig } from "../config/types.ts";
+import type { LayerConfig, RegarderConfig } from "../config/types.ts";
 import { validateConfig } from "../config/validate.ts";
 import { createBasemap, createBasemapSource } from "../map/basemaps.ts";
 import "../map/elements.ts";
-import { addConfiguredLayers, type QueryableEntry, type QueryLayer } from "../map/layers.ts";
+import { addConfiguredLayers, type QueryableEntry } from "../map/layers.ts";
+import { queryExtentForObjectIds } from "../query/extent.ts";
 import { QUERY_OPERATORS, buildWhereClause, type QueryFieldType } from "../query/where.ts";
 import { messageOf } from "../util.ts";
-import { runExport, serviceExportInfo, type ExportFormat } from "./exporter.ts";
+import {
+  clearServiceExportCache,
+  runExport,
+  serviceExportInfo,
+  type ExportFormat,
+} from "./exporter.ts";
 import { SelectionController } from "./selection.ts";
 import {
   applyAccent,
@@ -94,7 +100,8 @@ export async function start(): Promise<void> {
   const user = await restoreUser(config.portalUrl ?? "https://www.arcgis.com").catch(
     () => undefined,
   );
-  renderAccount(shell.account, config, appId, user);
+  const afterSignIn: { run: () => Promise<void> } = { run: async () => undefined };
+  renderAccount(shell.account, config, appId, user, () => afterSignIn.run());
 
   const basemap = createBasemap(config.basemap);
   const mapElement = document.createElement("arcgis-map") as ArcgisMap;
@@ -181,7 +188,8 @@ export async function start(): Promise<void> {
   if (!map) throw new Error("The map did not start.");
   const loaded = await addConfiguredLayers(map, config);
   for (const error of loaded.errors) showNotice(shell.notices, "danger", "Layer", error);
-  const queryable = loaded.entries;
+  const queryable: QueryableEntry[] = [...loaded.entries];
+  let failedLayers: LayerConfig[] = [...loaded.failed];
   wireSearch(search, config, queryable);
 
   const sketchLayer = new GraphicsLayer({ listMode: "hide", title: "Selection sketch" });
@@ -256,21 +264,62 @@ export async function start(): Promise<void> {
   });
   shell.zoomButton.addEventListener("click", () => {
     const active = selection.active();
-    const target = active?.geometry ?? sketchLayer.graphics.at(0)?.geometry;
-    if (target) void view.goTo(target);
-    else if (active) {
-      void active.entry.layer
-        .queryExtent(objectIdQuery(active.entry.layer, active.objectIds.slice(0, 200)))
-        .then((result) => view.goTo(result.extent));
+    if (active?.objectIds.length) {
+      void queryExtentForObjectIds(active.entry.layer, active.objectIds)
+        .then((extent) => {
+          if (extent) return view.goTo(extent);
+        })
+        .catch((error: unknown) =>
+          showNotice(shell.notices, "danger", "Selection", messageOf(error)),
+        );
+      return;
     }
+    const target = sketchLayer.graphics.at(0)?.geometry;
+    if (target) void view.goTo(target);
   });
   shell.tableLayer.addEventListener("calciteSelectChange", () => {
     const id = selectValue(shell.tableLayer);
     if (id) selection.show(id);
   });
 
-  wireQuery(shell, queryable, selection);
-  wireExport(shell, queryable, selection);
+  const queryTools = wireQuery(shell, queryable, selection);
+  const exportTools = wireExport(shell, queryable, selection);
+
+  afterSignIn.run = async () => {
+    clearServiceExportCache();
+    if (failedLayers.length === 0) {
+      exportTools.refresh();
+      showNotice(
+        shell.notices,
+        "success",
+        "Sign-in",
+        "Signed in. New requests will use your account.",
+      );
+      return;
+    }
+    showNotice(
+      shell.notices,
+      "info",
+      "Sign-in",
+      "Signed in. Retrying layers that could not be opened.",
+    );
+    const retried = await addConfiguredLayers(map, { ...config, layers: failedLayers });
+    for (const error of retried.errors) showNotice(shell.notices, "danger", "Layer", error);
+    queryable.push(...retried.entries);
+    failedLayers = retried.failed;
+    wireSearch(search, config, queryable);
+    queryTools.refresh();
+    exportTools.refresh();
+    if (retried.entries.length > 0) {
+      showNotice(
+        shell.notices,
+        "success",
+        "Layers",
+        `Opened ${retried.entries.length} layer${retried.entries.length === 1 ? "" : "s"} after sign-in.`,
+      );
+    }
+  };
+
   shell.loader.remove();
   if (queryable.length === 0 && loaded.errors.length === 0) {
     showNotice(
@@ -313,11 +362,14 @@ function wireQuery(
   shell: ReturnType<typeof renderShell>,
   queryable: QueryableEntry[],
   selection: SelectionController,
-): void {
-  setOptions(
-    shell.queryLayer,
-    queryable.map((entry) => ({ value: entry.id, label: entry.title })),
-  );
+): { refresh: () => void } {
+  const refreshLayerOptions = () => {
+    setOptions(
+      shell.queryLayer,
+      queryable.map((entry) => ({ value: entry.id, label: entry.title })),
+    );
+  };
+  refreshLayerOptions();
   setOptions(
     shell.queryOperator,
     QUERY_OPERATORS.map((operator) => ({ value: operator.id, label: operator.label })),
@@ -362,17 +414,26 @@ function wireQuery(
       showNotice(shell.notices, "danger", "Query", messageOf(error));
     });
   });
+  return {
+    refresh: () => {
+      refreshLayerOptions();
+      refreshFields();
+    },
+  };
 }
 
 function wireExport(
   shell: ReturnType<typeof renderShell>,
   queryable: QueryableEntry[],
   selection: SelectionController,
-): void {
-  setOptions(
-    shell.exportLayer,
-    queryable.map((entry) => ({ value: entry.id, label: entry.title })),
-  );
+): { refresh: () => void } {
+  const refreshLayerOptions = () => {
+    setOptions(
+      shell.exportLayer,
+      queryable.map((entry) => ({ value: entry.id, label: entry.title })),
+    );
+  };
+  refreshLayerOptions();
   setOptions(shell.exportScope, [
     { value: "selected", label: "Selected features" },
     { value: "all", label: "All features matching the layer filter" },
@@ -461,6 +522,12 @@ function wireExport(
       })
       .catch((error: unknown) => writeStatus(shell.exportStatus, messageOf(error)));
   });
+  return {
+    refresh: () => {
+      refreshLayerOptions();
+      refreshFormats();
+    },
+  };
 }
 
 function renderAccount(
@@ -468,6 +535,7 @@ function renderAccount(
   config: RegarderConfig,
   appId: string | undefined,
   user: SignedInUser | undefined,
+  onSignedIn?: (user: SignedInUser) => void | Promise<void>,
 ): void {
   host.replaceChildren();
   const mode = config.auth?.mode ?? "none";
@@ -504,11 +572,12 @@ function renderAccount(
   button.addEventListener("click", () => {
     const action =
       mode === "iwa"
-        ? signInIwa(config.portalUrl ?? "https://www.arcgis.com")
+        ? signInIwa(config.portalUrl ?? "https://www.arcgis.com", config.auth?.expiration)
         : signInOAuth(config.portalUrl ?? "https://www.arcgis.com");
     void action
-      .then((signedIn) => {
-        renderAccount(host, config, appId, signedIn);
+      .then(async (signedIn) => {
+        renderAccount(host, config, appId, signedIn, onSignedIn);
+        await onSignedIn?.(signedIn);
       })
       .catch((error: unknown) => {
         const quiet = document.createElement("span");
@@ -579,12 +648,6 @@ function refreshValueControl(
 
 function codedWrapVisible(shell: ReturnType<typeof renderShell>): boolean {
   return shell.queryValueWrap.hidden;
-}
-
-function objectIdQuery(layer: QueryLayer, objectIds: number[]): __esri.Query {
-  const query = layer.createQuery();
-  query.objectIds = objectIds;
-  return query;
 }
 
 function isQueryableField(name: string, type: string | null | undefined): boolean {

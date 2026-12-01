@@ -1,3 +1,4 @@
+import { authenticatedJsonRequest, type JsonRequestFn } from "../request.ts";
 export const REPLICA_FORMATS = ["shapefile", "filegdb", "sqlite"] as const;
 export type ReplicaFormat = (typeof REPLICA_FORMATS)[number];
 
@@ -104,18 +105,18 @@ export function interpretReplicaPayload(json: unknown): ReplicaOutcome {
 export async function requestReplica(
   serviceRoot: string,
   options: ReplicaRequestOptions,
-  fetchImpl: typeof fetch = fetch,
+  requestImpl: JsonRequestFn = authenticatedJsonRequest,
   timing: { timeoutMs?: number; intervalMs?: number; sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<{ resultUrl: string }> {
   const timeoutMs = timing.timeoutMs ?? 120_000;
   const intervalMs = timing.intervalMs ?? 2_000;
   const sleep = timing.sleep ?? defaultSleep;
-  const response = await fetchImpl(`${serviceRoot.replace(/\/$/, "")}/createReplica`, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: buildReplicaBody(options),
-  });
-  const payload = interpretReplicaPayload(await readJson(response));
+  const payload = interpretReplicaPayload(
+    await requestImpl(`${serviceRoot.replace(/\/$/, "")}/createReplica`, {
+      method: "POST",
+      body: buildReplicaBody(options),
+    }),
+  );
   if (payload.state === "completed") return { resultUrl: payload.resultUrl };
   if (payload.state === "failed") throw new Error(payload.message);
   if (!payload.statusUrl) throw new Error("The extract job did not return a status URL.");
@@ -124,10 +125,9 @@ export async function requestReplica(
   let statusUrl = payload.statusUrl;
   while (Date.now() - started <= timeoutMs) {
     await sleep(intervalMs);
-    const jobResponse = await fetchImpl(
-      statusUrl.includes("?") ? `${statusUrl}&f=json` : `${statusUrl}?f=json`,
+    const job = interpretReplicaPayload(
+      await requestImpl(statusUrl, { method: "GET", query: { f: "json" } }),
     );
-    const job = interpretReplicaPayload(await readJson(jobResponse));
     if (job.state === "completed") return { resultUrl: job.resultUrl };
     if (job.state === "failed") throw new Error(job.message);
     if (job.statusUrl) statusUrl = job.statusUrl;
@@ -165,14 +165,6 @@ function errorMessage(error: unknown): string {
     ? record.details.filter((detail): detail is string => typeof detail === "string")
     : [];
   return [description, ...details].filter(Boolean).join(" ") || "The extract request failed.";
-}
-
-async function readJson(response: Response): Promise<unknown> {
-  try {
-    return await response.json();
-  } catch {
-    return { error: { message: `The server returned ${response.status} and no JSON.` } };
-  }
 }
 
 function defaultSleep(ms: number): Promise<void> {

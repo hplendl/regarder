@@ -27,8 +27,17 @@ export interface GeoJsonPolygon {
   type: "Polygon";
   coordinates: number[][][];
 }
+export interface GeoJsonMultiPolygon {
+  type: "MultiPolygon";
+  coordinates: number[][][][];
+}
 export type GeoJsonGeometry =
-  GeoJsonPoint | GeoJsonMultiPoint | GeoJsonLineString | GeoJsonMultiLineString | GeoJsonPolygon;
+  | GeoJsonPoint
+  | GeoJsonMultiPoint
+  | GeoJsonLineString
+  | GeoJsonMultiLineString
+  | GeoJsonPolygon
+  | GeoJsonMultiPolygon;
 
 const WEB_MERCATOR = new Set([3857, 102100, 102113, 900913]);
 const GEOGRAPHIC = new Set([4326, 4269, 4267]);
@@ -73,7 +82,9 @@ export function arcgisGeometryToGeoJson(
     const rings = geometry.rings.map((ring) =>
       closeRing(ring.map(([x, y]) => roundPair(project(x, y)))),
     );
-    return { geometry: { type: "Polygon", coordinates: rings } };
+    const polygon = ringsToGeoJson(rings);
+    if (!polygon) return { empty: true };
+    return { geometry: polygon };
   }
   return { empty: true };
 }
@@ -97,6 +108,10 @@ export function geometryToWkt(geometry: GeoJsonGeometry | undefined): string {
       return `MULTILINESTRING (${geometry.coordinates.map((line) => `(${line.map(pair).join(", ")})`).join(", ")})`;
     case "Polygon":
       return `POLYGON (${geometry.coordinates.map((ring) => `(${ring.map(pair).join(", ")})`).join(", ")})`;
+    case "MultiPolygon":
+      return `MULTIPOLYGON (${geometry.coordinates
+        .map((polygon) => `(${polygon.map((ring) => `(${ring.map(pair).join(", ")})`).join(", ")})`)
+        .join(", ")})`;
   }
 }
 
@@ -113,6 +128,115 @@ export function pointLngLat(geometry: GeoJsonGeometry | undefined): {
   return { longitude: "", latitude: "" };
 }
 
+/**
+ * Convert Esri rings to GeoJSON. Esri exteriors are typically clockwise and
+ * holes counterclockwise. GeoJSON uses the right-hand rule (counterclockwise
+ * exteriors, clockwise holes). Rings that do not follow Esri winding, or holes
+ * that sit outside every exterior, are promoted to their own exteriors.
+ */
+export function ringsToGeoJson(
+  rings: number[][][],
+): GeoJsonPolygon | GeoJsonMultiPolygon | undefined {
+  const closed = rings.map((ring) => closeRing(ring.map((point) => [...point]))).filter(hasArea);
+  if (closed.length === 0) return undefined;
+
+  const clockwise: number[][][] = [];
+  const counterclockwise: number[][][] = [];
+  for (const ring of closed) {
+    if (signedArea(ring) < 0) clockwise.push(ring);
+    else counterclockwise.push(ring);
+  }
+
+  // Esri convention: clockwise = outer, counterclockwise = hole.
+  let outers = clockwise;
+  let holes = counterclockwise;
+  if (outers.length === 0) {
+    outers = counterclockwise;
+    holes = [];
+  }
+
+  const polygons = outers.map((outer) => [orientRing(outer, "ccw")]);
+  for (const hole of holes) {
+    const index = containingOuterIndex(polygons, hole);
+    if (index === undefined) {
+      polygons.push([orientRing(hole, "ccw")]);
+    } else {
+      polygons[index]?.push(orientRing(hole, "cw"));
+    }
+  }
+
+  if (polygons.length === 1) return { type: "Polygon", coordinates: polygons[0] };
+  return { type: "MultiPolygon", coordinates: polygons };
+}
+
+function containingOuterIndex(polygons: number[][][][], hole: number[][]): number | undefined {
+  let match: { index: number; area: number } | undefined;
+  for (let index = 0; index < polygons.length; index += 1) {
+    const outer = polygons[index]?.[0];
+    if (!outer || !ringContainsRing(outer, hole)) continue;
+    const area = Math.abs(signedArea(outer));
+    if (!match || area < match.area) match = { index, area };
+  }
+  return match?.index;
+}
+
+function ringContainsRing(outer: number[][], inner: number[][]): boolean {
+  const point = interiorPoint(inner);
+  return Boolean(point && pointInRing(point, outer));
+}
+
+function interiorPoint(ring: number[][]): number[] | undefined {
+  if (ring.length === 0) return undefined;
+  const first = ring[0];
+  const mid = ring[Math.floor(ring.length / 2)];
+  if (first && mid && (first[0] !== mid[0] || first[1] !== mid[1])) {
+    return [(first[0] + mid[0]) / 2, (first[1] + mid[1]) / 2];
+  }
+  return first;
+}
+
+function pointInRing(point: number[], ring: number[][]): boolean {
+  const x = point[0];
+  const y = point[1];
+  if (x === undefined || y === undefined) return false;
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+    const ix = ring[i]?.[0];
+    const iy = ring[i]?.[1];
+    const jx = ring[j]?.[0];
+    const jy = ring[j]?.[1];
+    if (ix === undefined || iy === undefined || jx === undefined || jy === undefined) continue;
+    const intersects =
+      iy > y !== jy > y && x < ((jx - ix) * (y - iy)) / (jy - iy || Number.EPSILON) + ix;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+function orientRing(ring: number[][], direction: "cw" | "ccw"): number[][] {
+  const area = signedArea(ring);
+  const isCcw = area > 0;
+  if ((direction === "ccw" && isCcw) || (direction === "cw" && !isCcw)) return ring;
+  const reversed = [...ring].reverse();
+  return closeRing(reversed);
+}
+
+/** Positive area is counterclockwise (GeoJSON exterior winding). */
+export function signedArea(ring: number[][]): number {
+  let sum = 0;
+  for (let i = 0; i < ring.length - 1; i += 1) {
+    const current = ring[i];
+    const next = ring[i + 1];
+    if (!current || !next) continue;
+    sum += current[0] * next[1] - next[0] * current[1];
+  }
+  return sum / 2;
+}
+
+function hasArea(ring: number[][]): boolean {
+  return Math.abs(signedArea(ring)) > 0;
+}
+
 function roundPair(pair: [number, number]): [number, number] {
   return [round(pair[0]), round(pair[1])];
 }
@@ -125,6 +249,7 @@ function closeRing(ring: number[][]): number[][] {
   if (ring.length === 0) return ring;
   const first = ring[0];
   const last = ring[ring.length - 1];
+  if (!first || !last) return ring;
   if (first[0] !== last[0] || first[1] !== last[1]) ring.push([first[0], first[1]]);
   return ring;
 }

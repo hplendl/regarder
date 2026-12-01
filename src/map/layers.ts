@@ -24,9 +24,10 @@ export interface QueryableEntry {
 export async function addConfiguredLayers(
   map: __esri.Map,
   config: RegarderConfig,
-): Promise<{ entries: QueryableEntry[]; errors: string[] }> {
+): Promise<{ entries: QueryableEntry[]; errors: string[]; failed: LayerConfig[] }> {
   const entries: QueryableEntry[] = [];
   const errors: string[] = [];
+  const failed: LayerConfig[] = [];
   for (const layerConfig of config.layers) {
     try {
       const layer = await createLayer(layerConfig, config.portalUrl ?? "https://www.arcgis.com");
@@ -34,9 +35,10 @@ export async function addConfiguredLayers(
       entries.push(...collectQueryable(layer, layerConfig));
     } catch (error) {
       errors.push(`${layerConfig.title}: ${messageOf(error)}`);
+      failed.push(layerConfig);
     }
   }
-  return { entries, errors };
+  return { entries, errors, failed };
 }
 
 async function createLayer(config: LayerConfig, portalUrl: string): Promise<__esri.Layer> {
